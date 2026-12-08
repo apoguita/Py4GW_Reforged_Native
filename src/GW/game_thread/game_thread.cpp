@@ -31,7 +31,9 @@ bool g_mutex_initialized = false;
 LeaveGameThreadFn g_leave_game_thread_func = nullptr;
 LeaveGameThreadFn g_leave_game_thread_original = nullptr;
 std::atomic<bool> g_initialized = false;
-std::atomic<bool> g_in_game_thread = false;
+// True only on the game thread while CallFunctions runs. Thread-local so the
+// "am I on the game thread" check never needs g_mutex.
+thread_local bool g_in_game_thread = false;
 std::vector<std::function<void()>> g_singleshot_callbacks;
 std::vector<CallbackEntry> g_callbacks;
 
@@ -40,24 +42,33 @@ void CallFunctions() {
         return;
     }
 
-    ::EnterCriticalSection(&g_mutex);
     g_in_game_thread = true;
 
-    if (!g_singleshot_callbacks.empty()) {
-        for (const auto& callback : g_singleshot_callbacks) {
-            callback();
-        }
-        g_singleshot_callbacks.clear();
-    }
+    // Run queued callbacks WITHOUT holding g_mutex. Python callbacks take the
+    // GIL, while a Python thread that already holds the GIL can block in
+    // Enqueue() on g_mutex: holding g_mutex here deadlocked the client
+    // (game thread: g_mutex -> GIL, Python thread: GIL -> g_mutex).
+    std::vector<std::function<void()>> singleshot_callbacks;
+    ::EnterCriticalSection(&g_mutex);
+    singleshot_callbacks.swap(g_singleshot_callbacks);
+    ::LeaveCriticalSection(&g_mutex);
 
+    for (const auto& callback : singleshot_callbacks) {
+        callback();
+    }
+    // Destroying the callbacks may take the GIL (PyGameThread.enqueue deleter),
+    // so this also stays outside g_mutex.
+    singleshot_callbacks.clear();
+
+    ::EnterCriticalSection(&g_mutex);
     PY4GW::HookStatus status = {};
     for (auto& entry : g_callbacks) {
         entry.callback(&status);
         ++status.altitude;
     }
+    ::LeaveCriticalSection(&g_mutex);
 
     g_in_game_thread = false;
-    ::LeaveCriticalSection(&g_mutex);
 }
 
 void __cdecl OnLeaveGameThread(void* unk) {
@@ -118,7 +129,6 @@ void Exit() {
 
     g_leave_game_thread_func = nullptr;
     g_leave_game_thread_original = nullptr;
-    g_in_game_thread = false;
 }
 
 bool Initialize() {
