@@ -15,7 +15,7 @@ struct CallbackEntry {
 extern CRITICAL_SECTION g_mutex;
 extern bool g_mutex_initialized;
 extern std::atomic<bool> g_initialized;
-extern std::atomic<bool> g_in_game_thread;
+extern thread_local bool g_in_game_thread;
 extern std::vector<std::function<void()>> g_singleshot_callbacks;
 extern std::vector<CallbackEntry> g_callbacks;
 
@@ -24,8 +24,10 @@ void ClearCalls() {
         return;
     }
 
+    // Destroy queued callbacks outside g_mutex: their destructors may take the GIL.
+    std::vector<std::function<void()>> singleshot_callbacks;
     ::EnterCriticalSection(&g_mutex);
-    g_singleshot_callbacks.clear();
+    singleshot_callbacks.swap(g_singleshot_callbacks);
     g_callbacks.clear();
     ::LeaveCriticalSection(&g_mutex);
 }
@@ -35,12 +37,15 @@ void Enqueue(std::function<void()> callback) {
         return;
     }
 
-    ::EnterCriticalSection(&g_mutex);
+    // On the game thread: run inline, no lock needed (CallFunctions does not
+    // hold g_mutex while callbacks run).
     if (g_in_game_thread) {
         callback();
-    } else {
-        g_singleshot_callbacks.push_back(std::move(callback));
+        return;
     }
+
+    ::EnterCriticalSection(&g_mutex);
+    g_singleshot_callbacks.push_back(std::move(callback));
     ::LeaveCriticalSection(&g_mutex);
 }
 
@@ -84,10 +89,7 @@ bool IsInGameThread() {
         return false;
     }
 
-    ::EnterCriticalSection(&g_mutex);
-    const bool result = g_in_game_thread;
-    ::LeaveCriticalSection(&g_mutex);
-    return result;
+    return g_in_game_thread;
 }
 
 }  // namespace GW::game_thread
