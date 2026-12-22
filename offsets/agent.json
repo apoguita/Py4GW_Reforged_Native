@@ -106,7 +106,7 @@
       ]
     },
     "get_agent_status_object_func": {
-      "log_level": "warning",
+      "log_level": "error",
       "on_fail": "continue",
       "steps": [
         { "name": "scan_energy_reader", "op": "scan", "pattern": "energy_bar_reader", "out": "reader" },

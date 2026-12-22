@@ -202,7 +202,7 @@ bool Init() {
     }
 
     // Overcast is a read-only additive capability. A client-pattern miss must
-    // not disable the rest of AgentMgr; GetOvercast() fails closed to 0.
+    // not disable the rest of AgentMgr; GetOvercast() then raises when called.
     ResolveAgentStatusObjectFunction();
 
     const bool do_world_action_ok = Logger::AssertHook(

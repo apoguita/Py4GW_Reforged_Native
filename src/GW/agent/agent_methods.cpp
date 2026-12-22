@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 namespace GW::agent {
     using SendDialogFn = void(__cdecl*)(uint32_t dialog_id);
@@ -133,30 +135,58 @@ namespace GW::agent {
         return npcs && npc_id < npcs->size() ? &npcs->at(npc_id) : nullptr;
     }
 
+    namespace {
+        enum class OvercastRead { Ok, NoStatusObject, Faulted };
+
+        // SEH-only helper: no C++ objects here, so __try is allowed.
+        OvercastRead ReadOvercastFieldsSafe(uint32_t agent_id, float* low_max_target, uint32_t* absolute_max) {
+            __try {
+                const auto* status = static_cast<const std::byte*>(g_get_agent_status_object(agent_id));
+                if (!status) {
+                    return OvercastRead::NoStatusObject;
+                }
+                std::memcpy(low_max_target, status + 0x11c, sizeof(*low_max_target));
+                std::memcpy(absolute_max, status + 0x124, sizeof(*absolute_max));
+                return OvercastRead::Ok;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                return OvercastRead::Faulted;
+            }
+        }
+    }
+
+    // Raises instead of returning 0 when the reader is unavailable or broken,
+    // so a client-build pattern miss is visible rather than looking like
+    // "no overcast". An agent without a status object has no overcast.
     float GetOvercast(uint32_t agent_id) {
-        if (!g_get_agent_status_object || !agent_id) {
+        if (!g_get_agent_status_object) {
+            throw std::runtime_error(
+                "GetOvercast: agent.get_agent_status_object_func was not resolved on this client build");
+        }
+        if (!agent_id) {
             return 0.0f;
         }
 
-        __try {
-            const auto* status = static_cast<const std::byte*>(g_get_agent_status_object(agent_id));
-            if (!status) {
-                return 0.0f;
-            }
-
-            float low_max_target = 0.0f;
-            uint32_t absolute_max = 0;
-            std::memcpy(&low_max_target, status + 0x11c, sizeof(low_max_target));
-            std::memcpy(&absolute_max, status + 0x124, sizeof(absolute_max));
-            if (!absolute_max || !std::isfinite(low_max_target)) {
-                return 0.0f;
-            }
-            return static_cast<float>(absolute_max) *
-                (1.0f - std::clamp(low_max_target, 0.0f, 1.0f));
+        float low_max_target = 0.0f;
+        uint32_t absolute_max = 0;
+        switch (ReadOvercastFieldsSafe(agent_id, &low_max_target, &absolute_max)) {
+        case OvercastRead::NoStatusObject:
+            return 0.0f;
+        case OvercastRead::Faulted:
+            throw std::runtime_error(
+                "GetOvercast: reading the agent status object faulted for agent " + std::to_string(agent_id));
+        case OvercastRead::Ok:
+            break;
         }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (!std::isfinite(low_max_target)) {
+            throw std::runtime_error(
+                "GetOvercast: agent status object holds a non-finite energy target for agent " + std::to_string(agent_id));
+        }
+        if (!absolute_max) {
             return 0.0f;
         }
+        return static_cast<float>(absolute_max) *
+            (1.0f - std::clamp(low_max_target, 0.0f, 1.0f));
     }
 
     bool ChangeTarget(AgentID agent_id) {
